@@ -34,6 +34,7 @@ from .generate import (
     _with_small_m,
     eos_token_ids,
 )
+from .memory_snapshot import CacheMemory, cache_memory
 
 STEP = 256  # KV buffer grows in chunks of this many columns (like mlx-lm's caches)
 
@@ -569,6 +570,12 @@ class SpecSlots:
     @property
     def has_free_slot(self) -> bool:
         return self.n_active < self.capacity
+
+    def memory_snapshot(self) -> CacheMemory:
+        """Measure cache arrays for active rows without evaluating or changing them."""
+        if self.n_active == 0:
+            return CacheMemory(0, 0)
+        return cache_memory(self.caches, self.ctx[:self.n_active])
 
     def admit(self, prompt_ids: list[int], *, max_new_tokens: int,
               on_text=None, stop=None, meta=None) -> None:

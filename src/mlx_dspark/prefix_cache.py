@@ -72,6 +72,8 @@ import os
 
 import mlx.core as mx
 
+from .memory_snapshot import CacheMemory, array_tree_bytes
+
 
 def _lcp(a: list[int], b: list[int]) -> int:
     n = min(len(a), len(b))
@@ -131,13 +133,13 @@ def _layer_trimmable(c) -> bool:
 
 
 def _cache_ram_bytes(cache) -> int:
-    total = 0
-    for c in cache:
-        st = getattr(c, "state", None)
-        if isinstance(st, (list, tuple)):
-            for a in st:
-                total += getattr(a, "nbytes", 0)
-    return total
+    total = array_tree_bytes([getattr(c, "state", None) for c in cache])
+    return total or 0
+
+
+def _ctx_ram_bytes(ctx) -> int:
+    total = array_tree_bytes([(getattr(c, "k", None), getattr(c, "v", None)) for c in ctx or []])
+    return total or 0
 
 
 # -- checkpoint snapshots ---------------------------------------------------------------
@@ -220,12 +222,8 @@ def _restore(make_cache, make_ctx, snapshot):
 
 def _snapshot_ram_bytes(snapshot) -> int:
     snap, snap_ctx = snapshot
-    total = sum(getattr(v, "nbytes", 0)
-                for state, _ in snap
-                for v in (state if isinstance(state, (list, tuple)) else [state]))
-    if snap_ctx:
-        total += sum(getattr(a, "nbytes", 0) for pair in snap_ctx for a in pair)
-    return total
+    target = array_tree_bytes([state for state, _ in snap]) or 0
+    return target + (array_tree_bytes(snap_ctx) or 0)
 
 
 class _Slot:
@@ -427,6 +425,25 @@ class PrefixCache:
         self._anchor = 0
         self._clear_spill_files()
 
+    def memory_snapshot(self) -> CacheMemory:
+        """Measure retained RAM arrays without materializing, evaluating, or changing them."""
+        seen: set[int] = set()
+        target: int | None = 0
+        drafter: int | None = 0
+        rungs: int | None = 0
+        for slot in self._slots:
+            if slot.snapshot is not None:
+                snap, snap_ctx = slot.snapshot
+                target = _add_bytes(target, array_tree_bytes(
+                    [state for state, _ in snap], seen))
+                drafter = _add_bytes(drafter, array_tree_bytes(snap_ctx, seen))
+            elif slot.cache is not None:
+                target = _add_bytes(target, _target_tree_bytes(slot.cache, seen))
+                drafter = _add_bytes(drafter, _ctx_tree_bytes(slot.ctx, seen))
+            rungs = _add_bytes(rungs, _rungs_tree_bytes(slot.rungs, seen))
+        rungs = _add_bytes(rungs, _rungs_tree_bytes(self._pending_rungs, seen))
+        return CacheMemory(target, drafter, rungs)
+
     def shed(self, level: str = "warn") -> dict:
         """Give memory back under OS pressure (see :mod:`~mlx_dspark.memory_guard`).
 
@@ -442,7 +459,9 @@ class PrefixCache:
         def slot_bytes(s) -> int:
             if s.snapshot is not None:
                 return _snapshot_ram_bytes(s.snapshot) + _rung_ram_bytes(s.rungs)
-            return _cache_ram_bytes(s.cache) if s.cache is not None else 0
+            if s.cache is None:
+                return 0
+            return _cache_ram_bytes(s.cache) + _ctx_ram_bytes(s.ctx)
 
         before = sum(slot_bytes(s) for s in self._slots) + _rung_ram_bytes(self._pending_rungs)
         slots_before = len(self._slots)
@@ -531,7 +550,8 @@ class PrefixCache:
         # the single most reusable thing this cache ever holds.
         def total() -> int:
             return sum((_snapshot_ram_bytes(s.snapshot) + _rung_ram_bytes(s.rungs))
-                       if s.snapshot is not None else _cache_ram_bytes(s.cache)
+                       if s.snapshot is not None
+                       else _cache_ram_bytes(s.cache) + _ctx_ram_bytes(s.ctx)
                        for s in self._slots if s.cache is not None or s.snapshot is not None)
 
         for slot in reversed(self._slots):
@@ -582,3 +602,27 @@ class PrefixCache:
         for p in glob.glob(os.path.join(self.l2_dir, "*_cache_*.safetensors")):
             with contextlib.suppress(OSError):
                 os.remove(p)
+
+
+def _add_bytes(left: int | None, right: int | None) -> int | None:
+    return None if left is None or right is None else left + right
+
+
+def _ctx_tree_bytes(ctx, seen: set[int]) -> int | None:
+    if ctx is None:
+        return 0
+    if any(not hasattr(c, "k") or not hasattr(c, "v") for c in ctx):
+        return None
+    return array_tree_bytes(
+        [(getattr(c, "k", None), getattr(c, "v", None)) for c in ctx], seen)
+
+
+def _target_tree_bytes(cache, seen: set[int]) -> int | None:
+    if any(not hasattr(c, "state") for c in cache):
+        return None
+    return array_tree_bytes([c.state for c in cache], seen)
+
+
+def _rungs_tree_bytes(rungs: dict, seen: set[int]) -> int | None:
+    states = [state for cap in rungs.values() for _, state, _ in cap]
+    return array_tree_bytes(states, seen)

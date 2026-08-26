@@ -256,6 +256,14 @@ batched forward for ~2.5× aggregate throughput (see [Concurrent throughput](#co
 re-prefill each turn — measured on an ~8k-token context: first token in ~62 s cold vs **0.2–1 s** on
 cached turns, hybrid targets included (see [Prefix caching](#prefix-caching)).
 
+`GET /metrics` also includes `memory_attribution` schema version 1. It reports logical target
+and drafter weight bytes, active request-cache bytes, and retained prefix-cache bytes. Cache
+components are exclusive and sampled together at a generation-thread boundary; the
+`draft_model_may_overlap_target` flag states when model-weight totals may share bound tensors.
+Unsupported layouts remain `null`. These values are array ownership, not physical residency,
+process RSS, compressed memory, or swap usage; the existing `memory` object remains the
+process-wide MLX allocator view.
+
 ### Security
 
 `mlx-dspark serve` is a local, single-user server. It binds `127.0.0.1` by default; if you expose

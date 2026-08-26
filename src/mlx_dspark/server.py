@@ -46,6 +46,7 @@ from .generate import (
 )
 from .load import apply_wired_limit, load_dflash, load_drafter, load_target, resolve_mode
 from .lookup import lookup_generate
+from .memory_snapshot import CacheMemory, MemorySnapshotStore, cache_memory
 from .prefix_cache import PrefixCache, _lcp, target_cache_reusable
 from .roofline import (
     REFERENCE_BANDWIDTH_GB_S,
@@ -223,12 +224,24 @@ def _device_name() -> str | None:
         return None
 
 
-def _param_bytes(model) -> list[tuple[str, int]]:
-    """``[(name, nbytes)]`` for every parameter — reads sizes only, evaluates nothing."""
+def _param_items(model) -> list[tuple[str, object]]:
+    """Return named parameter references without evaluating their arrays."""
     from mlx.utils import tree_flatten
 
-    return [(name, int(getattr(arr, "nbytes", 0) or 0))
-            for name, arr in tree_flatten(model.parameters())]
+    return list(tree_flatten(model.parameters()))
+
+
+def _param_bytes(items: list[tuple[str, object]]) -> list[tuple[str, int]]:
+    return [(name, int(getattr(arr, "nbytes", 0) or 0)) for name, arr in items]
+
+
+def _exclusive_drafter_items(target_items, drafter_items):
+    """Exclude bound target arrays from the drafter's logical weight ownership."""
+    target_ids = {id(array) for _, array in target_items}
+    owned = [(name, array) for name, array in drafter_items if id(array) not in target_ids]
+    excluded = sum(int(getattr(array, "nbytes", 0) or 0)
+                   for _, array in drafter_items if id(array) in target_ids)
+    return owned, excluded
 
 
 def _machine_facts(target, drafter, cfg: dict | None, kv_per_token: int | None,
@@ -250,13 +263,19 @@ def _machine_facts(target, drafter, cfg: dict | None, kv_per_token: int | None,
         facts["bandwidth"] = ({"gb_s": chip["bandwidth_gb_s"], "source": "theoretical"}
                               if chip.get("bandwidth_gb_s") else None)
     model = getattr(target, "model", target)
-    facts["target"] = weight_footprint(_param_bytes(model), cfg)
+    target_items = _param_items(model)
+    facts["target"] = weight_footprint(_param_bytes(target_items), cfg)
     if drafter is not None:
         # Informational only (RAM), never part of the single-stream ceiling. Reuse-head
-        # drafters (DFlash, Muse) hold references to the target's embed/lm_head, so a
-        # naive sum can include those — labelled as such.
-        facts["drafter"] = {**weight_footprint(_param_bytes(drafter)),
-                            "may_include_bound_target_tensors": True}
+        # drafters can hold references to target embed/lm_head arrays; exclude those by
+        # identity so target and drafter logical bytes remain exclusive.
+        drafter_items, excluded = _exclusive_drafter_items(
+            target_items, _param_items(drafter))
+        facts["drafter"] = {
+            **weight_footprint(_param_bytes(drafter_items)),
+            "may_include_bound_target_tensors": False,
+            "bound_target_bytes_excluded": excluded,
+        }
     return facts
 
 
@@ -394,6 +413,9 @@ class Engine:
         # Machine + model facts behind /machine (chip, measured bandwidth, weight footprint,
         # KV bytes/token) — filled by load(); {} for engines built directly (tests, library).
         self.machine: dict = {}
+        self._memory = MemorySnapshotStore()
+        self._active_cache = None
+        self._active_ctx = None
         self.last_verdict: dict | None = None              # roofline verdict of the last request
         self._last_context: int = 0                        # prompt+completion of the last request
         # Memory-pressure guard (memory_guard.py): started by load(), stopped by close().
@@ -844,8 +866,24 @@ class Engine:
                 inner(**kw)
             if self.memory_guard is not None:
                 self.memory_guard.on_round()      # a pending shed lands here, between rounds
+            self._publish_memory()
 
         return wrapped
+
+    def _publish_memory(self, active: CacheMemory | None = None) -> None:
+        """Capture one coherent cache snapshot on the generation thread."""
+        if active is None:
+            active = cache_memory(self._active_cache, self._active_ctx)
+            if self.mode == "dflash" and self._active_cache is not None:
+                active = CacheMemory(active.target_bytes, None)
+        retained = (self.prefix.memory_snapshot() if self.prefix is not None
+                    else CacheMemory(0, 0))
+        self._memory.publish(active, retained)
+
+    def _clear_active_memory(self) -> None:
+        """Drop serial observation handles and publish the retained idle state."""
+        self._active_cache = self._active_ctx = None
+        self._publish_memory(CacheMemory(0, 0))
 
     def _generate_impl(self, *args, **kwargs) -> GenResult:
         # `_busy` is what the memory guard reads to decide "shed now" vs "wait for a round
@@ -910,6 +948,19 @@ class Engine:
                         self.prefix.checkpoint(c, x, pos, _ids)
                     elif pos < _stable:
                         self.prefix.rung(c, pos)
+        if cache is None:
+            cache = self.target.make_cache()
+            if self.mode == "dspark":
+                ctx = self.drafter.make_ctx_cache()
+        self._active_cache, self._active_ctx = cache, ctx
+        self._publish_memory()
+        prefix_on_prefill = on_prefill
+
+        def on_prefill(c, x, pos):
+            if prefix_on_prefill is not None:
+                prefix_on_prefill(c, x, pos)
+            self._active_cache, self._active_ctx = c, x
+            self._publish_memory()
         # Depth-aware cap for DERIVED defaults: a long prompt shrinks the verify width,
         # because verify cost carries a measured width-x-depth KV-read term the flat
         # chat-depth curves can't see (cap 7 at 32k measured 1.05x vs cap 3's 1.48x;
@@ -971,12 +1022,16 @@ class Engine:
         except BaseException:                     # never leave a desynced cache behind
             if self.prefix is not None:
                 self.prefix.reset()
+            self._clear_active_memory()
             raise
-        if self.prefix is not None and cache is not None and self.mode != "dflash":
-            # dflash slots come only from the boundary checkpoint during prefill: its
-            # drafter ctx window can't serve trim-mode reuse, so a post-generation trim
-            # slot would be a broken promise on a dense target (see _build_prefix_cache).
-            self.prefix.store(cache, ctx, prompt_ids, res.token_ids)
+        try:
+            if self.prefix is not None and self.mode != "dflash":
+                # dflash slots come only from the boundary checkpoint during prefill: its
+                # drafter ctx window can't serve trim-mode reuse, so a post-generation trim
+                # slot would be a broken promise on a dense target (see _build_prefix_cache).
+                self.prefix.store(cache, ctx, prompt_ids, res.token_ids)
+        finally:
+            self._clear_active_memory()
         self.stats["requests"] += 1
         self.stats["prompt_tokens"] += len(prompt_ids)
         self.stats["completion_tokens"] += res.num_tokens
@@ -1168,6 +1223,7 @@ class Engine:
             if s["generation_seconds"] else 0.0,
             "mean_decode_tokens_per_sec": round(ct / s["decode_seconds"], 1)
             if s.get("decode_seconds") else 0.0,
+            "memory_attribution": self._memory.payload(self.machine),
             "prefix_cache": self.prefix.info() if self.prefix is not None else {"enabled": False},
             "auto_cap": self.cap_controller.info() if self.cap_controller is not None else None,
             # per-round aggregates, incl. position acceptance (d_0, d_1, …) — the drafter
@@ -1665,6 +1721,7 @@ class BatchEngine:
                             break
                     while waiting and slots.has_free_slot:
                         admitted += self._admit(slots, waiting.pop(0))
+                eng._publish_memory(slots.memory_snapshot())
                 peak = max(peak, slots.n_active)
                 for job, res in slots.step():
                     job.result = res
@@ -1674,12 +1731,15 @@ class BatchEngine:
                     s["prompt_tokens"] += len(job.prompt_ids)
                     s["completion_tokens"] += res.num_tokens
                     s["sum_accept_len"] += res.mean_accept_len * res.num_tokens
+                eng._publish_memory(slots.memory_snapshot())
         except BaseException as e:  # noqa: BLE001
             outstanding = waiting + [slots.meta[b] for b in range(slots.n_active)]
             for j in outstanding:
                 if j is not None and not j.done.is_set():
                     j.error = e
                     j.done.set()
+        finally:
+            eng._publish_memory(CacheMemory(0, 0))
         eng.stats["generation_seconds"] += time.time() - t0
         eng.stats["decode_seconds"] += time.time() - t0   # batch wall has no separate prefill split -> decode==e2e here
         self.batch_stats["batched_requests"] += admitted
